@@ -38,26 +38,44 @@ POST_NAME = "/submit-contact"
 
 
 def load_sessions(log_path: str, persona: str):
-    """Returns {session_id: [(timestamp, name), ...]} sorted by timestamp."""
+    """Returns {session_id: [(timestamp, name, is_session_start), ...]} sorted by timestamp."""
     sessions = defaultdict(list)
     with open(log_path, newline="") as fh:
         for row in csv.DictReader(fh):
             if row["persona"] != persona or not row["timestamp"]:
                 continue
-            sessions[row["session_id"]].append((float(row["timestamp"]), row["name"]))
+            sessions[row["session_id"]].append(
+                (float(row["timestamp"]), row["name"], row.get("is_session_start") == "1")
+            )
     for sid in sessions:
         sessions[sid].sort(key=lambda t: t[0])
     return sessions
 
 
-def extract_nav_gaps_ms(sessions) -> list[float]:
+def extract_nav_gaps_ms(sessions):
+    """Returns (gaps_ms, n_excluded_post, n_excluded_session_start).
+
+    Two gap categories are excluded from the wait_between_actions comparison,
+    persona-independent:
+      - post-adjacent: typing-delay / submit-settle gaps around a POST (formfilling only).
+      - session-arrival: the gap leading into a new session's first nav. Locust loops the
+        same greenlet straight into a new session (wait_time=constant(0)) instead of
+        quitting and respawning like the Selenium bot, so this gap doesn't exist in the
+        reference model at all (see FormFillingScenario.java: the bot's process just ends).
+    """
     gaps = []
+    n_excl_post = 0
+    n_excl_session_start = 0
     for navs in sessions.values():
         for i in range(1, len(navs)):
+            if navs[i][2]:
+                n_excl_session_start += 1
+                continue
             if navs[i][1] == POST_NAME or navs[i - 1][1] == POST_NAME:
+                n_excl_post += 1
                 continue
             gaps.append((navs[i][0] - navs[i - 1][0]) * 1000.0)
-    return gaps
+    return gaps, n_excl_post, n_excl_session_start
 
 
 def sample_target_ms(persona: str, n: int) -> np.ndarray:
@@ -80,13 +98,14 @@ def _cycle_split_ms(persona: str) -> float:
 
 def analyze(persona, log_path, mc_n, outdir):
     sessions = load_sessions(log_path, persona)
-    obs = extract_nav_gaps_ms(sessions)
+    obs, n_excl_post, n_excl_session_start = extract_nav_gaps_ms(sessions)
     nav_counts = [len(navs) for navs in sessions.values()]
     tgt = sample_target_ms(persona, mc_n)
     split = _cycle_split_ms(persona)
 
     res = {
         "persona": persona, "n_sessions": len(sessions), "n_gaps": len(obs),
+        "n_excl_post": n_excl_post, "n_excl_session_start": n_excl_session_start,
         "navs_med": int(np.median(nav_counts)) if nav_counts else 0,
         "navs_min": min(nav_counts) if nav_counts else 0,
         "navs_max": max(nav_counts) if nav_counts else 0,
@@ -140,14 +159,16 @@ def render_report(results, args) -> str:
     L.append(f"- Log: `{args.log_path}`  |  Monte-Carlo target n = `{args.mc_n}`.\n")
 
     L.append("| Persona | sessions | navs/session (med, min–max) | gaps | "
+             "excl. post-adj | excl. session-arrival | "
              "frac≥split obs | frac≥split target | median obs / target | "
              "KS stat | KS p | Verdict |")
-    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in results:
         ks_stat = f"{r['ks_stat']:.4f}" if r["ks_stat"] is not None else "—"
         ks_p = f"{r['ks_p']:.4f}" if r["ks_p"] is not None else "—"
         L.append(f"| {r['persona']} | {r['n_sessions']} | "
                  f"{r['navs_med']} ({r['navs_min']}–{r['navs_max']}) | {r['n_gaps']} | "
+                 f"{r['n_excl_post']} | {r['n_excl_session_start']} | "
                  f"{r['p_long_obs']:.3f} | {r['p_long_target']:.3f} | "
                  f"{r['obs_med_s']:.1f}s / {r['tgt_med_s']:.1f}s | "
                  f"{ks_stat} | {ks_p} | {verdict(r['ks_p'])} |")
@@ -157,9 +178,15 @@ def render_report(results, args) -> str:
              "(minimum cycle length). Compare obs against the *target* column, "
              "not a bare parameter — `fwdWait`'s heavy right tail means "
              "non-cycle draws can also exceed the split.\n")
-    L.append("- Gaps adjacent to `/submit-contact` (POST) are excluded — those "
-             "are typing-delay / submit-settle gaps, not `wait_between_actions` "
-             "think-time.\n")
+    L.append("- **excl. post-adj**: gaps adjacent to `/submit-contact` (POST) — "
+             "typing-delay / submit-settle gaps, not `wait_between_actions` "
+             "think-time (formfilling only).\n")
+    L.append("- **excl. session-arrival**: gaps leading into a new session's "
+             "first navigation (`is_session_start=1`, from `request_logger.py`). "
+             "Locust loops the same greenlet straight into a new session "
+             "(`wait_time=constant(0)`) instead of quitting and respawning like "
+             "the Selenium bot, so this gap type doesn't exist in the reference "
+             "model — applies to all three personas.\n")
     L.append("- KS is two-sample (`ks_2samp`) between observed gaps and the "
              "Monte-Carlo mixture. At large n even small real differences reject; "
              "read the p-value together with `<persona>_actiongap_locust.png`.\n")

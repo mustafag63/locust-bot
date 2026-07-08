@@ -31,10 +31,14 @@ class TechMarketUser(HttpUser):
 
     def on_start(self):
         self.session_id = uuid.uuid4().hex
+        self._session_start_pending = True
 
     def nav(self, path: str, name: str = None, **kwargs):
+        is_session_start = self._session_start_pending
+        self._session_start_pending = False
         return self.client.get(path, name=name or path,
-                                context={"persona": self.persona_name, "session_id": self.session_id},
+                                context={"persona": self.persona_name, "session_id": self.session_id,
+                                         "is_session_start": is_session_start},
                                 **kwargs)
 
     def wait_between_actions(self, timing: timing_profile.TimingProfile):
@@ -57,6 +61,7 @@ class BrowsingUser(TechMarketUser):
 
     @task
     def session(self):
+        self._session_start_pending = True
         self.nav("/index.html")
         self.wait_between_actions(self.timing)
         current = S.HOME
@@ -98,6 +103,7 @@ class SearchingUser(TechMarketUser):
 
     @task
     def session(self):
+        self._session_start_pending = True
         self.nav("/index.html")
         self.wait_between_actions(self.timing)
         current = S.HOME
@@ -138,6 +144,7 @@ class FormFillingUser(TechMarketUser):
 
     @task
     def session(self):
+        self._session_start_pending = True
         self._run_entry_phase()
         self._run_contact_phase()
 

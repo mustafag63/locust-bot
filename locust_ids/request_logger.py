@@ -20,13 +20,16 @@ _file = None
 _writer = None
 
 
+_HEADER = ["timestamp", "persona", "session_id", "name", "response_time_ms", "exception", "is_session_start"]
+
+
 def _open_writer(path: str):
     global _file, _writer
     is_new = not os.path.exists(path) or os.path.getsize(path) == 0
     _file = open(path, "a", newline="")
     _writer = csv.writer(_file)
     if is_new:
-        _writer.writerow(["timestamp", "persona", "session_id", "name", "response_time_ms", "exception"])
+        _writer.writerow(_HEADER)
         _file.flush()
 
 
@@ -41,6 +44,7 @@ def _on_request(request_type, name, response_time, response_length, exception, c
             persona, session_id, name,
             f"{response_time:.3f}" if response_time is not None else "",
             "1" if exception else "",
+            "1" if context.get("is_session_start") else "",
         ])
         _file.flush()
 
